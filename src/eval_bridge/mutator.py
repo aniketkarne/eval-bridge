@@ -77,6 +77,51 @@ _NUM_RE = re.compile(r"\b\d+\b")
 
 _CLAUSE_SPLIT_RE = re.compile(r"(?<=,)\s+|(?<=;)\s+|(?<=\.)\s+")
 
+# Fraction of detected entities a single entity-swap pass replaces. Below 1.0
+# so successive passes on the same text differ; the caller falls back to a
+# single random span when this rolls nothing.
+_ENTITY_KEEP_PROB = 0.6
+
+# How many times a variant draw is re-rolled when it lands on a body already
+# emitted. Bounded so an op that cannot change its input (reorder on a
+# single-clause prompt) still returns in fixed time.
+_MAX_DEDUP_RETRIES = 4
+
+# A capitalized token here is an instruction verb ("Summarize the report"),
+# not a name. Multi-token runs are left to the name matcher.
+_SENTENCE_END_RE = re.compile(r"[.!?]\s*$")
+
+
+def _is_sentence_lead(text: str, match: re.Match) -> bool:
+    """True when *match* opens the text or follows sentence-ending punctuation."""
+    if match.start() == 0:
+        return True
+    return bool(_SENTENCE_END_RE.search(text[: match.start()]))
+
+
+def _body_key(prompt: str, system: str | None, messages: list[dict[str, Any]]) -> tuple:
+    """Hashable identity for a mutated body, order-insensitive over messages."""
+    return (
+        prompt,
+        system,
+        tuple(sorted((m.get("role", ""), str(m.get("content", ""))) for m in messages)),
+    )
+
+
+# Scrubber output tokens: {email}, {ip}, {jwt}, {api_token}, {credit_card},
+# {ssn} — see ScrubberConfig. These are load-bearing, not prose.
+_PLACEHOLDER_RE = re.compile(r"\{[a-z_]+\}")
+
+
+def _placeholder_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of scrubber placeholder tokens in *text*."""
+    return [(m.start(), m.end()) for m in _PLACEHOLDER_RE.finditer(text)]
+
+
+def _overlaps(match: re.Match, spans: list[tuple[int, int]]) -> bool:
+    """True when *match* intersects any of *spans*."""
+    return any(match.start() < end and start < match.end() for start, end in spans)
+
 # Common contractions and short words we won't typo. Typos on these add
 # noise without testing anything useful.
 _PROTECTED_TYPO = frozenset({
@@ -140,21 +185,31 @@ def mutate_fixture(
         ops = [("identity", _identity)]
 
     variants: list[Fixture] = []
+    seen: set[tuple] = {_body_key(fixture.prompt, fixture.system, fixture.messages)}
     for i in range(n):
         # Round-robin pick the op, then add a touch of randomness so the
-        # same family still varies across indices.
-        op_name, op_fn = ops[i % len(ops)]
-        mutated_prompt = op_fn(fixture.prompt, rng)
-        mutated_system = (
-            op_fn(fixture.system, rng) if fixture.system else fixture.system
-        )
-        mutated_messages = (
-            [_msg_with_swapped_content(m, op_fn, rng) for m in fixture.messages]
-            if fixture.messages
-            else list(fixture.messages)
-        )
-        if op_name == "reorder" and len(mutated_messages) > 2:
-            mutated_messages = _reorder_messages(mutated_messages, rng)
+        # same family still varies across indices. Re-draw while the result
+        # matches a body already emitted or the source itself, rotating to the
+        # next family each attempt: an op that cannot change its input at all
+        # (reorder on a single-clause prompt) would otherwise burn every retry
+        # and still emit a verbatim copy.
+        for attempt in range(_MAX_DEDUP_RETRIES):
+            op_name, op_fn = ops[(i + attempt) % len(ops)]
+            mutated_prompt = op_fn(fixture.prompt, rng)
+            mutated_system = (
+                op_fn(fixture.system, rng) if fixture.system else fixture.system
+            )
+            mutated_messages = (
+                [_msg_with_swapped_content(m, op_fn, rng) for m in fixture.messages]
+                if fixture.messages
+                else list(fixture.messages)
+            )
+            if op_name == "reorder" and len(mutated_messages) > 2:
+                mutated_messages = _reorder_messages(mutated_messages, rng)
+            body = _body_key(mutated_prompt, mutated_system, mutated_messages)
+            if body not in seen:
+                break
+        seen.add(body)
 
         # Strip any assertions that pinned the original wording — they
         # would defeat the purpose of mutation. Forbidden substrings stay
@@ -179,47 +234,56 @@ def mutate_fixture(
 def _entity_swap(text: str, rng: random.Random) -> str:
     """Replace names/dates/numbers with stable placeholders.
 
-    Replacement happens in reverse order so span indices don't shift mid-
-    pass. The counters are RNG-seeded so the same seed produces the same
-    placeholder identities.
+    Each call swaps an RNG-chosen non-empty subset of the detected entities,
+    so repeated calls on the same text yield different variants. Swapping
+    every entity unconditionally made the family deterministic regardless of
+    seed, so ``mutate_fixture(families=("entity",), n=5)`` returned five
+    byte-identical fixtures.
+
+    A capitalized token that opens the text (or follows sentence-ending
+    punctuation) is left alone unless it starts a multi-token run: "Summarize
+    the report for Jane Doe." is an instruction, and replacing its verb with
+    ``[NAME_1]`` asks the model a different question instead of testing
+    whether the fix generalizes past the captured wording.
     """
-    counters = {"name": 0, "date": 0, "num": 0}
+    spans: list[tuple[int, int, str]] = []
 
-    def pick_label(kind: str) -> str:
-        counters[kind] += 1
-        # Mix the counter with rng for variety, but stay deterministic
-        # across calls in this pass.
-        return f"[{kind.upper()}_{counters[kind]}]"
-
-    edits: list[tuple[int, int, str]] = []
-
-    # Names (whole-word capitalized tokens)
     for m in _NAME_RE.finditer(text):
-        edits.append((m.start(), m.end(), pick_label("name")))
-    # Dates
+        if _is_sentence_lead(text, m) and " " not in m.group(0):
+            continue
+        spans.append((m.start(), m.end(), "name"))
     for m in _DATE_RE.finditer(text):
-        edits.append((m.start(), m.end(), pick_label("date")))
-    # Numbers
+        spans.append((m.start(), m.end(), "date"))
     for m in _NUM_RE.finditer(text):
-        edits.append((m.start(), m.end(), pick_label("num")))
+        spans.append((m.start(), m.end(), "num"))
 
-    if not edits:
+    if not spans:
         return text
-    # Resolve overlaps: keep the earliest-starting match.
-    edits.sort(key=lambda e: (e[0], -e[1]))
+
+    # Resolve overlaps: keep the earliest-starting, longest match.
+    spans.sort(key=lambda s: (s[0], -s[1]))
     deduped: list[tuple[int, int, str]] = []
     last_end = -1
-    for start, end, repl in edits:
+    for start, end, kind in spans:
         if start < last_end:
             continue
-        deduped.append((start, end, repl))
+        deduped.append((start, end, kind))
         last_end = end
+
+    # Pick the subset to noise. Always at least one so a variant is never a
+    # silent copy of the source.
+    chosen = [s for s in deduped if rng.random() < _ENTITY_KEEP_PROB]
+    if not chosen:
+        chosen = [deduped[rng.randrange(len(deduped))]]
+
+    counters = {"name": 0, "date": 0, "num": 0}
 
     out_parts: list[str] = []
     cursor = 0
-    for start, end, repl in deduped:
+    for start, end, kind in chosen:
+        counters[kind] += 1
         out_parts.append(text[cursor:start])
-        out_parts.append(repl)
+        out_parts.append(f"[{kind.upper()}_{counters[kind]}]")
         cursor = end
     out_parts.append(text[cursor:])
     return "".join(out_parts)
@@ -230,9 +294,20 @@ def _typo(text: str, rng: random.Random) -> str:
 
     Transposition is preferred (closer to mobile-keyboard errors). If the
     text is too short or has no eligible word, returns the input unchanged.
+
+    Words inside a scrubber placeholder (``{email}``, ``{api_token}``) are
+    never eligible: those tokens are the scrubber's output, and a variant
+    carrying ``{emal}`` no longer round-trips through the scrubber's own
+    token vocabulary.
     """
+    protected = _placeholder_spans(text)
     words = list(_WORD_RE.finditer(text))
-    eligible = [m for m in words if m.group(0).lower() not in _PROTECTED_TYPO and len(m.group(0)) >= 4]
+    eligible = [
+        m for m in words
+        if m.group(0).lower() not in _PROTECTED_TYPO
+        and len(m.group(0)) >= 4
+        and not _overlaps(m, protected)
+    ]
     if not eligible:
         return text
     target = rng.choice(eligible)
@@ -257,19 +332,39 @@ def _reorder_clauses(text: str, rng: random.Random) -> str:
     Only operates on text with >=2 split points — single-clause text is
     returned unchanged. Preserves the opening clause (so the prompt still
     starts with the same instruction).
+
+    The split is a lookbehind, so each part still carries the punctuation it
+    ended with. That punctuation belongs to the gap *after* a clause, not to
+    the clause: shuffling with it attached produced "doc;," and left a
+    dangling comma whenever a mid-sentence clause landed last. Separators are
+    therefore held positionally and reattached after the shuffle.
     """
     parts = _CLAUSE_SPLIT_RE.split(text)
     if len(parts) < 3:
         return text
+
+    bodies: list[str] = []
+    seps: list[str] = []
+    for part in parts:
+        stripped = part.rstrip(",;.")
+        seps.append(part[len(stripped):])
+        bodies.append(stripped)
+
     # parts[0] is the leading text before the first comma; preserve it.
-    head = parts[0]
-    body = parts[1:]
+    head = bodies[0]
+    tail = bodies[1:]
+    tail_seps = seps[1:]
+    original = list(tail)
     # Fisher-Yates shuffle, but only if it'll actually move something.
-    rng.shuffle(body)
-    if body == parts[1:]:
+    rng.shuffle(tail)
+    if tail == original:
         # Force at least one swap so callers get a real mutation.
-        body[0], body[-1] = body[-1], body[0]
-    return head + ", " + ", ".join(body)
+        tail[0], tail[-1] = tail[-1], tail[0]
+
+    out = head + seps[0]
+    for clause, sep in zip(tail, tail_seps):
+        out += " " + clause + sep
+    return out
 
 
 def _synonym(text: str, rng: random.Random) -> str:
