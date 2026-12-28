@@ -1,14 +1,14 @@
 """eval-bridge: capture LLM failures, scrub PII, replay offline as eval fixtures."""
 
 from .errors import (
+    ConfigError,
     EvalBridgeError,
     FixtureError,
     ProviderError,
     ScrubberError,
 )
-from .errors import EvalBridgeError
 from .fixture import Fixture, FixtureSet, load_fixture, load_fixture_dir
-from .incident import COUNTER_FILE, next_incident_id
+from .incident import COUNTER_FILE, IncidentIDError, next_incident_id
 from .runner import (
     AssertionReport,
     Runner,
@@ -56,6 +56,7 @@ __all__ = [
     "BUILTIN_SCORERS",
     "BIAS",
     "Config",
+    "ConfigError",
     "DEFAULT_PATTERNS",
     "EvalBridgeError",
     "FAITHFULNESS",
